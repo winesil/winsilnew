@@ -49,7 +49,6 @@ thead tr th { text-align: right !important; }
 </style>
 """, unsafe_allow_html=True)
 
-
 # ----------------------------------------------------------------------------
 # חיבור ל-Google Sheets — קאשינג "resource" (נשאר חי בין ריצות, לא נוצר מחדש)
 # ----------------------------------------------------------------------------
@@ -162,8 +161,8 @@ def load_inventory_df(ws):
         ["TRUE", "True", "true", "1", "כן", "✓"]
     )
     df["display_name"] = (df["יקב"].astype(str).str.strip() + " — " +
-                           df["שם היין"].astype(str).str.strip() + " " +
-                           df["שנה"].astype(str).str.strip()).str.strip()
+                          df["שם היין"].astype(str).str.strip() + " " +
+                          df["שנה"].astype(str).str.strip()).str.strip()
     return df.reset_index(drop=True)
 
 
@@ -209,10 +208,16 @@ def record_sale_in_inventory(ws, row_num, new_stock, new_sold, new_sold_month):
     ws.update(f"F{row_num}:I{row_num}", [[new_stock, new_sold, new_sold_month, this_month_label()]])
 
 
-def append_sales_log(ws, wine_name, wine_type, unit_price, qty, method, customer_name):
-    ws.append_row([now_str(), wine_name, wine_type, unit_price, qty,
-                   "בהקפה" if method == "credit" else "מזומן/אשראי",
-                   customer_name or ""])
+def append_sales_log_rows(ws, cart_lines, method, customer_name):
+    """כותב שורה ללוג לכל פריט בעגלה, בקריאה אחת — כולן עם אותה חותמת זמן (= אותה מכירה)."""
+    ts = now_str()
+    method_label = "בהקפה" if method == "credit" else "מזומן/אשראי"
+    rows = [
+        [ts, line["wine_name"], line["wine_type"], line["unit_price"], line["qty"],
+         method_label, customer_name or ""]
+        for line in cart_lines
+    ]
+    ws.append_rows(rows)
 
 
 def add_customer(ws, name, phone):
@@ -268,9 +273,14 @@ tab_register, tab_inventory, tab_debtors, tab_reports = st.tabs(
 with tab_register:
     st.subheader("מכירה חדשה")
 
+    if "cart" not in st.session_state:
+        st.session_state["cart"] = []
+    cart = st.session_state["cart"]
+
     if inv_df.empty:
         st.info("אין עדיין פריטים במלאי — עבור ללשונית 'מלאי' והוסף פריט ראשון.")
     else:
+        # --- בחירת פריט והוספה לעגלה ---
         options = ["בחר פריט…"] + inv_df["display_name"].tolist()
         choice = st.selectbox("פריט", options, key="sale_item")
 
@@ -284,8 +294,59 @@ with tab_register:
                 )
             else:
                 unit_price = float(row["מחיר מכירה"])
-                st.write(f"מחיר ליחידה: **₪{unit_price:,.0f}**  |  מלאי זמין: **{int(row['מלאי'])}**")
+                st.write(f"מחיר ליחידה: **₪{unit_price:,.0f}** | מלאי זמין: **{int(row['מלאי'])}**")
 
+            if st.button("➕ הוסף לעגלה", key="add_to_cart"):
+                if row["is_open_price"] and (not unit_price or unit_price <= 0):
+                    st.error("הזן מחיר מכירה לפריט הזה")
+                else:
+                    row_num = int(row["_row"])
+                    for line in cart:
+                        # אותו פריט באותו מחיר — מאחדים לשורה אחת במקום לכפול
+                        if line["row_num"] == row_num and line["unit_price"] == unit_price:
+                            line["qty"] += int(qty)
+                            break
+                    else:
+                        cart.append({
+                            "id": uuid.uuid4().hex[:8],
+                            "row_num": row_num,
+                            "display_name": row["display_name"],
+                            "wine_name": str(row["שם היין"]).strip(),
+                            "wine_type": str(row.get("סוג", "")),
+                            "unit_price": unit_price,
+                            "qty": int(qty),
+                        })
+                    reset_fields(["sale_item", "sale_qty", "open_price_input"])
+                    st.rerun()
+
+        # --- העגלה ---
+        if cart:
+            st.divider()
+            st.markdown("#### 🛒 העגלה")
+            for line in list(cart):
+                c1, c2, c3 = st.columns([5, 2, 1])
+                c1.write(f"**{line['display_name']}**  \n{line['qty']} × ₪{line['unit_price']:,.0f}")
+                c2.write(f"₪{line['unit_price'] * line['qty']:,.0f}")
+                if c3.button("🗑", key=f"rm_{line['id']}"):
+                    cart[:] = [l for l in cart if l["id"] != line["id"]]
+                    st.rerun()
+
+            cart_total = sum(l["unit_price"] * l["qty"] for l in cart)
+            st.metric("סה\"כ לתשלום", f"₪{cart_total:,.0f}")
+
+            # אזהרה (לא חסימה) אם מבקשים יותר ממה שרשום במלאי
+            stock_by_row = {int(r["_row"]): int(r["מלאי"]) for _, r in inv_df.iterrows()}
+            needed = {}
+            names = {}
+            for l in cart:
+                needed[l["row_num"]] = needed.get(l["row_num"], 0) + l["qty"]
+                names[l["row_num"]] = l["display_name"]
+            for rn, need in needed.items():
+                have = stock_by_row.get(rn, 0)
+                if need > have:
+                    st.warning(f"{names[rn]}: בעגלה {need} אבל במלאי רשום {have}. המלאי יתאפס ל-0.")
+
+            # --- אופן תשלום ולקוח ---
             method = st.radio("אופן תשלום", ["מזומן / אשראי", "בהקפה (חוב)"], horizontal=True, key="sale_method")
             method_key = "credit" if method == "בהקפה (חוב)" else "cash"
 
@@ -314,29 +375,63 @@ with tab_register:
                         else:
                             st.warning("הזן שם לקוח")
 
-            if st.button("💾 רשום מכירה", type="primary", width="stretch"):
-                if row["is_open_price"] and (not unit_price or unit_price <= 0):
-                    st.error("הזן מחיר מכירה לפריט הזה")
-                elif method_key == "credit" and not customer_name:
+            b1, b2 = st.columns([3, 1])
+            checkout = b1.button("💾 רשום מכירה", type="primary", width="stretch", key="checkout")
+            if b2.button("נקה עגלה", width="stretch", key="clear_cart"):
+                cart.clear()
+                st.rerun()
+
+            if checkout:
+                if method_key == "credit" and not customer_name:
                     st.error("בחר לקוח להקפה, או הוסף לקוח חדש")
                 else:
-                    line_total = unit_price * qty
-                    new_stock = max(0, int(row["מלאי"]) - qty)
-                    same_month = row["חודש מעקב"] == this_month_label()
-                    new_sold_month = (int(row["נמכר החודש"]) + qty) if same_month else qty
-                    new_sold = int(row["נמכר"]) + qty
+                    try:
+                        # קוראים מחדש מהגיליון כדי לעבוד על המלאי העדכני ולא על עותק ישן בקאש
+                        clear_data_cache()
+                        fresh_inv = load_inventory_df(inv_ws)
+                        fresh_by_row = {int(r["_row"]): r for _, r in fresh_inv.iterrows()}
 
-                    record_sale_in_inventory(inv_ws, int(row["_row"]), new_stock, new_sold, new_sold_month)
-                    append_sales_log(sales_ws, row["שם היין"], row["סוג"], unit_price, qty, method_key, customer_name)
+                        problems = []
+                        qty_by_row = {}
+                        for l in cart:
+                            fr = fresh_by_row.get(l["row_num"])
+                            if fr is None or str(fr["שם היין"]).strip() != l["wine_name"]:
+                                problems.append(l["display_name"])
+                            else:
+                                qty_by_row[l["row_num"]] = qty_by_row.get(l["row_num"], 0) + l["qty"]
 
-                    if method_key == "credit" and customer_row_num:
-                        adjust_customer_balance(cust_ws, customer_row_num, line_total)
+                        if problems:
+                            st.error("הגיליון השתנה מאז שהוספת לעגלה עבור: " + ", ".join(problems) +
+                                     " — לא נרשם כלום. נקה עגלה והוסף מחדש.")
+                        else:
+                            # 1) עדכון מלאי — פעם אחת לכל פריט (גם אם הופיע כמה פעמים בעגלה)
+                            for rn, q in qty_by_row.items():
+                                fr = fresh_by_row[rn]
+                                new_stock = max(0, int(fr["מלאי"]) - q)
+                                same_month = str(fr.get("חודש מעקב", "")) == this_month_label()
+                                new_sold_month = (int(fr["נמכר החודש"]) + q) if same_month else q
+                                new_sold = int(fr["נמכר"]) + q
+                                record_sale_in_inventory(inv_ws, rn, new_stock, new_sold, new_sold_month)
 
-                    clear_data_cache()
-                    sale_summary = f"✅ נרשם: {row['display_name']} — ₪{line_total:,.0f}"
-                    reset_fields(["sale_item", "sale_qty", "open_price_input", "sale_method", "sale_customer"])
-                    st.session_state["flash_msg"] = sale_summary
-                    st.rerun()
+                            # 2) לוג מכירות — שורה לכל פריט, בקריאה אחת
+                            append_sales_log_rows(sales_ws, cart, method_key, customer_name)
+
+                            # 3) חוב ללקוח — סכום העגלה כולה
+                            if method_key == "credit" and customer_row_num:
+                                adjust_customer_balance(cust_ws, customer_row_num, cart_total)
+
+                            clear_data_cache()
+                            items_count = sum(l["qty"] for l in cart)
+                            summary = f"✅ נרשמה מכירה: {len(cart)} פריטים ({items_count} יחידות) — ₪{cart_total:,.0f}"
+                            cart.clear()
+                            reset_fields(["sale_item", "sale_qty", "open_price_input", "sale_method", "sale_customer"])
+                            st.session_state["flash_msg"] = summary
+                            st.rerun()
+                    except Exception as e:
+                        clear_data_cache()
+                        st.error("אירעה שגיאה באמצע הרישום. ייתכן שחלק מהעדכונים כבר נכתבו — "
+                                 "בדוק בגיליון (מלאי ולוג מכירות) לפני שמנסים שוב.")
+                        st.exception(e)
 
 # ---- מלאי ----
 with tab_inventory:
@@ -370,13 +465,12 @@ with tab_inventory:
                 st.warning("הזן מחיר מכירה, או סמן 'מחיר משתנה'")
             else:
                 add_inventory_row(inv_ws, producer.strip(), wine_name.strip(), year.strip(),
-                                   buy_price, sell_price, stock, wtype.strip(), open_price)
+                                  buy_price, sell_price, stock, wtype.strip(), open_price)
                 clear_data_cache()
                 reset_fields(["inv_producer", "inv_wine_name", "inv_year", "inv_wtype",
                               "inv_open_price", "inv_buy_price", "inv_sell_price", "inv_stock"])
                 st.session_state["flash_msg"] = f"✅ נוסף: {wine_name}"
                 st.rerun()
-
 
 # ---- חייבים ----
 with tab_debtors:
@@ -389,12 +483,12 @@ with tab_debtors:
         if not debtors.empty:
             for _, c in debtors.iterrows():
                 col1, col2, col3 = st.columns([3, 2, 2])
-                col1.write(f"**{c['שם']}**  \n{c['טלפון'] or 'ללא טלפון'}")
+                col1.write(f"**{c['שם']}** \n{c['טלפון'] or 'ללא טלפון'}")
                 col2.write(f"חייב ₪{c['יתרת חוב']:,.0f}")
                 with col3:
                     with st.popover("קבל תשלום"):
                         amt = st.number_input("סכום שהתקבל (₪)", min_value=0.0,
-                                               value=float(c["יתרת חוב"]), key=f"pay_{c['_row']}")
+                                              value=float(c["יתרת חוב"]), key=f"pay_{c['_row']}")
                         if st.button("רשום תשלום", key=f"paybtn_{c['_row']}"):
                             adjust_customer_balance(cust_ws, int(c["_row"]), -amt)
                             append_payment(pay_ws, c["שם"], amt)
