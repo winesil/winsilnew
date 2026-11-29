@@ -32,10 +32,12 @@ CUSTOMERS_SHEET = "customers"
 PAYMENTS_SHEET = "payments_log"
 
 CUSTOMERS_COLS = ["מזהה", "שם", "טלפון", "יתרת חוב"]
+CUSTOMERS_EXTRA_COLS = ["כתובת"]
 PAYMENTS_COLS = ["תאריך", "לקוח", "סכום"]
 SALES_LOG_BASE_COLS = ["תאריך", "שם היין", "סוג", "מחיר", "כמות"]
-SALES_LOG_EXTRA_COLS = ["אופן תשלום", "לקוח"]
+SALES_LOG_EXTRA_COLS = ["אופן תשלום", "לקוח", "מזהה לקוח"]
 
+NO_CUSTOMER = "ללא לקוח"
 DATA_TTL = 30  # שניות — כמה זמן לשמור נתונים בזיכרון לפני שקוראים שוב מהגיליון
 
 st.set_page_config(page_title="קופה — ניהול הכנסות וחייבים", page_icon="🍷", layout="centered")
@@ -96,7 +98,9 @@ def setup_worksheets(_sh):
     sales_ws = _get_or_create_ws(_sh, SALES_LOG_SHEET, SALES_LOG_BASE_COLS + SALES_LOG_EXTRA_COLS)
     _ensure_extra_columns(sales_ws, SALES_LOG_EXTRA_COLS)
 
-    cust_ws = _get_or_create_ws(_sh, CUSTOMERS_SHEET, CUSTOMERS_COLS)
+    cust_ws = _get_or_create_ws(_sh, CUSTOMERS_SHEET, CUSTOMERS_COLS + CUSTOMERS_EXTRA_COLS)
+    _ensure_extra_columns(cust_ws, CUSTOMERS_EXTRA_COLS)
+
     pay_ws = _get_or_create_ws(_sh, PAYMENTS_SHEET, PAYMENTS_COLS)
 
     return {"inv": inv_ws, "sales": sales_ws, "cust": cust_ws, "pay": pay_ws}
@@ -166,34 +170,102 @@ def load_inventory_df(ws):
     return df.reset_index(drop=True)
 
 
+def _customer_labels(df):
+    """short = השם להצגה (שם, ואם אין — טלפון, ואם אין — כתובת). label = ייחודי, לשימוש בתפריטי בחירה."""
+    if df.empty:
+        df["short"] = pd.Series(dtype="object")
+        df["label"] = pd.Series(dtype="object")
+        return df
+
+    def short_of(r):
+        name = str(r["שם"]).strip()
+        phone = str(r["טלפון"]).strip()
+        addr = str(r["כתובת"]).strip()
+        return name or phone or addr or f"לקוח {str(r['מזהה']).strip()}"
+
+    def label_of(r):
+        parts = [str(r["שם"]).strip(), str(r["טלפון"]).strip()]
+        joined = " · ".join(p for p in parts if p)
+        return joined or short_of(r)
+
+    df["short"] = df.apply(short_of, axis=1)
+    labels = df.apply(label_of, axis=1)
+    dup = labels.duplicated(keep=False)
+    df["label"] = [f"{lab} ({str(cid).strip()})" if d else lab
+                   for lab, d, cid in zip(labels, dup, df["מזהה"])]
+    return df
+
+
 def load_customers_df(ws):
     values = fetch_raw_values(ws, "customers")
+    all_cols = CUSTOMERS_COLS + CUSTOMERS_EXTRA_COLS
     if len(values) <= 1:
-        return pd.DataFrame(columns=CUSTOMERS_COLS + ["_row"])
-    df = pd.DataFrame(values[1:], columns=values[0])
-    df["_row"] = range(2, 2 + len(df))
-    for col in CUSTOMERS_COLS:
-        if col not in df.columns:
-            df[col] = 0 if col == "יתרת חוב" else ""
+        df = pd.DataFrame(columns=all_cols + ["_row"])
+    else:
+        df = pd.DataFrame(values[1:], columns=values[0])
+        df["_row"] = range(2, 2 + len(df))
+        for col in all_cols:
+            if col not in df.columns:
+                df[col] = 0 if col == "יתרת חוב" else ""
+        # מדלגים על שורות ריקות לגמרי (בלי מזהה, שם, טלפון וכתובת)
+        non_blank = (df[["מזהה", "שם", "טלפון", "כתובת"]].astype(str)
+                     .apply(lambda s: s.str.strip()).ne("").any(axis=1))
+        df = df[non_blank].copy()
     df["יתרת חוב"] = pd.to_numeric(df["יתרת חוב"], errors="coerce").fillna(0)
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    return _customer_labels(df)
 
 
 def load_sales_log_df(ws):
     values = fetch_raw_values(ws, "sales_log")
+    all_cols = SALES_LOG_BASE_COLS + SALES_LOG_EXTRA_COLS
     if len(values) <= 1:
-        return pd.DataFrame(columns=SALES_LOG_BASE_COLS + SALES_LOG_EXTRA_COLS)
+        return pd.DataFrame(columns=all_cols)
     headers = values[0]
     df = pd.DataFrame(values[1:], columns=headers)
-    for col in SALES_LOG_BASE_COLS + SALES_LOG_EXTRA_COLS:
+    for col in all_cols:
         if col not in df.columns:
             df[col] = ""
     return df
 
 
+def prep_log(df):
+    """מוסיף עמודות מספריות/תאריך ללוג המכירות לצורך חישובים."""
+    df = df.copy()
+    df["תאריך_dt"] = pd.to_datetime(df["תאריך"], errors="coerce")
+    df["מחיר"] = pd.to_numeric(df["מחיר"], errors="coerce").fillna(0)
+    df["כמות"] = pd.to_numeric(df["כמות"], errors="coerce").fillna(0)
+    df["סה\"כ"] = df["מחיר"] * df["כמות"]
+    return df
+
+
+def customer_purchases(log_df, cust):
+    """שורות הלוג של לקוח: לפי מזהה, ובמכירות ישנות (בלי מזהה) — לפי שם זהה."""
+    cid = str(cust["מזהה"]).strip()
+    name = str(cust["שם"]).strip()
+    ids = log_df["מזהה לקוח"].astype(str).str.strip()
+    names = log_df["לקוח"].astype(str).str.strip()
+    mask = pd.Series(False, index=log_df.index)
+    if cid:
+        mask = mask | (ids == cid)
+    if name:
+        mask = mask | ((ids == "") & (names == name))
+    return log_df[mask]
+
+
 # ----------------------------------------------------------------------------
 # פעולות כתיבה (לא מקוששות בכוונה — צריכות לקרות מיד)
 # ----------------------------------------------------------------------------
+def sheet_headers(ws):
+    return [h.strip() for h in ws.row_values(1)]
+
+
+def append_by_headers(ws, mapping):
+    """כותב שורה לפי שמות העמודות בפועל — לא תלוי בסדר העמודות בגיליון."""
+    headers = sheet_headers(ws)
+    ws.append_row([mapping.get(h, "") for h in headers], value_input_option="RAW")
+
+
 def add_inventory_row(ws, producer, name, year, buy_price, sell_price, stock, wtype, open_price):
     ws.append_row([
         producer, name, year,
@@ -208,22 +280,34 @@ def record_sale_in_inventory(ws, row_num, new_stock, new_sold, new_sold_month):
     ws.update(f"F{row_num}:I{row_num}", [[new_stock, new_sold, new_sold_month, this_month_label()]])
 
 
-def append_sales_log_rows(ws, cart_lines, method, customer_name):
+def append_sales_log_rows(ws, cart_lines, method, customer_name, customer_id):
     """כותב שורה ללוג לכל פריט בעגלה, בקריאה אחת — כולן עם אותה חותמת זמן (= אותה מכירה)."""
+    headers = sheet_headers(ws)
     ts = now_str()
     method_label = "בהקפה" if method == "credit" else "מזומן/אשראי"
-    rows = [
-        [ts, line["wine_name"], line["wine_type"], line["unit_price"], line["qty"],
-         method_label, customer_name or ""]
-        for line in cart_lines
-    ]
-    ws.append_rows(rows)
+    rows = []
+    for line in cart_lines:
+        mapping = {
+            "תאריך": ts, "שם היין": line["wine_name"], "סוג": line["wine_type"],
+            "מחיר": line["unit_price"], "כמות": line["qty"],
+            "אופן תשלום": method_label,
+            "לקוח": customer_name or "", "מזהה לקוח": customer_id or "",
+        }
+        rows.append([mapping.get(h, "") for h in headers])
+    ws.append_rows(rows, value_input_option="RAW")
 
 
-def add_customer(ws, name, phone):
+def add_customer(ws, name, phone, address):
     cid = str(uuid.uuid4())[:8]
-    ws.append_row([cid, name, phone, 0])
+    append_by_headers(ws, {"מזהה": cid, "שם": name, "טלפון": phone, "יתרת חוב": 0, "כתובת": address})
     return cid
+
+
+def update_customer_details(ws, row_num, name, phone, address):
+    headers = sheet_headers(ws)
+    for col_name, value in (("שם", name), ("טלפון", phone), ("כתובת", address)):
+        a1 = gspread.utils.rowcol_to_a1(row_num, headers.index(col_name) + 1)
+        ws.update(range_name=a1, values=[[value]])
 
 
 def adjust_customer_balance(ws, row_num, delta):
@@ -264,9 +348,29 @@ if st.button("🔄 רענן נתונים מהגיליון"):
 
 inv_df = load_inventory_df(inv_ws)
 cust_df = load_customers_df(cust_ws)
+log_df = prep_log(load_sales_log_df(sales_ws))  # קריאה אחת, משמשת את לשונית הלקוחות ואת הדוחות
 
-tab_register, tab_inventory, tab_debtors, tab_reports = st.tabs(
-    ["🧾 קופה", "📦 מלאי", "📒 חייבים", "📊 דוחות"]
+
+def render_add_customer(prefix, select_in_sale=False):
+    """טופס הוספת לקוח — כל השדות אופציונליים, אבל חייבים לפחות אחד כדי שיהיה מה לשמור."""
+    n = st.text_input("שם (לא חובה)", key=f"{prefix}_name")
+    p = st.text_input("טלפון (לא חובה)", key=f"{prefix}_phone")
+    a = st.text_input("כתובת (לא חובה)", key=f"{prefix}_addr")
+    if st.button("הוסף לקוח", key=f"{prefix}_btn"):
+        if not (n.strip() or p.strip() or a.strip()):
+            st.warning("מלא לפחות שדה אחד (שם, טלפון או כתובת)")
+        else:
+            cid = add_customer(cust_ws, n.strip(), p.strip(), a.strip())
+            clear_data_cache()
+            reset_fields([f"{prefix}_name", f"{prefix}_phone", f"{prefix}_addr"])
+            if select_in_sale:
+                st.session_state["pending_sale_customer_id"] = cid
+            st.session_state["flash_msg"] = f"✅ נוסף לקוח: {n.strip() or p.strip() or a.strip()}"
+            st.rerun()
+
+
+tab_register, tab_inventory, tab_debtors, tab_customers, tab_reports = st.tabs(
+    ["🧾 קופה", "📦 מלאי", "📒 חייבים", "👥 לקוחות", "📊 דוחות"]
 )
 
 # ---- קופה ----
@@ -346,34 +450,41 @@ with tab_register:
                 if need > have:
                     st.warning(f"{names[rn]}: בעגלה {need} אבל במלאי רשום {have}. המלאי יתאפס ל-0.")
 
-            # --- אופן תשלום ולקוח ---
+            # --- אופן תשלום ---
             method = st.radio("אופן תשלום", ["מזומן / אשראי", "בהקפה (חוב)"], horizontal=True, key="sale_method")
             method_key = "credit" if method == "בהקפה (חוב)" else "cash"
 
-            customer_name = None
-            customer_row_num = None
-            if method_key == "credit":
-                if cust_df.empty:
-                    st.warning("אין עדיין לקוחות רשומים — הוסף לקוח חדש למטה.")
-                else:
-                    cust_choice = st.selectbox("לקוח", ["בחר לקוח…"] + cust_df["שם"].tolist(), key="sale_customer")
-                    if cust_choice != "בחר לקוח…":
-                        crow = cust_df[cust_df["שם"] == cust_choice].iloc[0]
-                        customer_name = crow["שם"]
-                        customer_row_num = int(crow["_row"])
+            # --- לקוח (אופציונלי; חובה רק בהקפה) ---
+            cust_options = [NO_CUSTOMER] + cust_df["label"].tolist()
 
-                with st.expander("+ הוסף לקוח חדש"):
-                    new_cust_name = st.text_input("שם הלקוח", key="new_cust_name_reg")
-                    new_cust_phone = st.text_input("טלפון (לא חובה)", key="new_cust_phone_reg")
-                    if st.button("הוסף לקוח", key="add_cust_reg"):
-                        if new_cust_name.strip():
-                            add_customer(cust_ws, new_cust_name.strip(), new_cust_phone.strip())
-                            clear_data_cache()
-                            reset_fields(["new_cust_name_reg", "new_cust_phone_reg"])
-                            st.session_state["flash_msg"] = f"✅ נוסף לקוח: {new_cust_name}"
-                            st.rerun()
-                        else:
-                            st.warning("הזן שם לקוח")
+            # אחרי הוספת לקוח חדש מתוך המכירה — בוחרים אותו אוטומטית
+            pending_id = st.session_state.pop("pending_sale_customer_id", None)
+            if pending_id is not None:
+                found = cust_df[cust_df["מזהה"].astype(str).str.strip() == str(pending_id)]
+                if not found.empty:
+                    st.session_state["sale_customer"] = found.iloc[0]["label"]
+            if st.session_state.get("sale_customer") not in cust_options:
+                st.session_state.pop("sale_customer", None)
+
+            cust_choice = st.selectbox(
+                "לקוח (לא חובה" + (" — בהקפה חובה לבחור)" if method_key == "credit" else ")"),
+                cust_options, key="sale_customer",
+            )
+
+            customer_name = None
+            customer_id = ""
+            customer_row_num = None
+            if cust_choice != NO_CUSTOMER:
+                crow = cust_df[cust_df["label"] == cust_choice].iloc[0]
+                customer_name = crow["short"]
+                customer_id = str(crow["מזהה"]).strip()
+                customer_row_num = int(crow["_row"])
+                if method_key == "credit":
+                    st.caption(f"חוב נוכחי: ₪{crow['יתרת חוב']:,.0f} ← אחרי המכירה: "
+                               f"₪{crow['יתרת חוב'] + cart_total:,.0f}")
+
+            with st.expander("+ הוסף לקוח חדש"):
+                render_add_customer("reg", select_in_sale=True)
 
             b1, b2 = st.columns([3, 1])
             checkout = b1.button("💾 רשום מכירה", type="primary", width="stretch", key="checkout")
@@ -382,11 +493,11 @@ with tab_register:
                 st.rerun()
 
             if checkout:
-                if method_key == "credit" and not customer_name:
-                    st.error("בחר לקוח להקפה, או הוסף לקוח חדש")
+                if method_key == "credit" and customer_row_num is None:
+                    st.error("בהקפה חובה לבחור לקוח (או להוסיף לקוח חדש)")
                 else:
                     try:
-                        # קוראים מחדש מהגיליון כדי לעבוד על המלאי העדכני ולא על עותק ישן בקאש
+                        # קוראים מחדש מהגיליון כדי לעבוד על הנתונים העדכניים ולא על עותק ישן בקאש
                         clear_data_cache()
                         fresh_inv = load_inventory_df(inv_ws)
                         fresh_by_row = {int(r["_row"]): r for _, r in fresh_inv.iterrows()}
@@ -399,6 +510,14 @@ with tab_register:
                                 problems.append(l["display_name"])
                             else:
                                 qty_by_row[l["row_num"]] = qty_by_row.get(l["row_num"], 0) + l["qty"]
+
+                        if customer_id:
+                            fresh_cust = load_customers_df(cust_ws)
+                            fc = fresh_cust[fresh_cust["מזהה"].astype(str).str.strip() == customer_id]
+                            if fc.empty:
+                                problems.append("הלקוח שנבחר")
+                            else:
+                                customer_row_num = int(fc.iloc[0]["_row"])
 
                         if problems:
                             st.error("הגיליון השתנה מאז שהוספת לעגלה עבור: " + ", ".join(problems) +
@@ -413,16 +532,18 @@ with tab_register:
                                 new_sold = int(fr["נמכר"]) + q
                                 record_sale_in_inventory(inv_ws, rn, new_stock, new_sold, new_sold_month)
 
-                            # 2) לוג מכירות — שורה לכל פריט, בקריאה אחת
-                            append_sales_log_rows(sales_ws, cart, method_key, customer_name)
+                            # 2) לוג מכירות — שורה לכל פריט, בקריאה אחת, כולל הלקוח אם נבחר
+                            append_sales_log_rows(sales_ws, cart, method_key, customer_name, customer_id)
 
-                            # 3) חוב ללקוח — סכום העגלה כולה
+                            # 3) חוב ללקוח — סכום העגלה כולה (רק בהקפה)
                             if method_key == "credit" and customer_row_num:
                                 adjust_customer_balance(cust_ws, customer_row_num, cart_total)
 
                             clear_data_cache()
                             items_count = sum(l["qty"] for l in cart)
                             summary = f"✅ נרשמה מכירה: {len(cart)} פריטים ({items_count} יחידות) — ₪{cart_total:,.0f}"
+                            if customer_name:
+                                summary += f" — {customer_name}"
                             cart.clear()
                             reset_fields(["sale_item", "sale_qty", "open_price_input", "sale_method", "sale_customer"])
                             st.session_state["flash_msg"] = summary
@@ -483,7 +604,8 @@ with tab_debtors:
         if not debtors.empty:
             for _, c in debtors.iterrows():
                 col1, col2, col3 = st.columns([3, 2, 2])
-                col1.write(f"**{c['שם']}** \n{c['טלפון'] or 'ללא טלפון'}")
+                contact = " · ".join(x for x in [str(c["טלפון"]).strip(), str(c["כתובת"]).strip()] if x)
+                col1.write(f"**{c['short']}** \n{contact or 'ללא פרטי קשר'}")
                 col2.write(f"חייב ₪{c['יתרת חוב']:,.0f}")
                 with col3:
                     with st.popover("קבל תשלום"):
@@ -491,7 +613,7 @@ with tab_debtors:
                                               value=float(c["יתרת חוב"]), key=f"pay_{c['_row']}")
                         if st.button("רשום תשלום", key=f"paybtn_{c['_row']}"):
                             adjust_customer_balance(cust_ws, int(c["_row"]), -amt)
-                            append_payment(pay_ws, c["שם"], amt)
+                            append_payment(pay_ws, c["short"], amt)
                             clear_data_cache()
                             reset_fields([f"pay_{c['_row']}"])
                             st.session_state["flash_msg"] = f"✅ נרשם תשלום ₪{amt:,.0f}"
@@ -502,29 +624,94 @@ with tab_debtors:
         st.info("אין עדיין לקוחות רשומים.")
 
     with st.expander("+ הוסף לקוח חדש"):
-        cname = st.text_input("שם הלקוח", key="new_cust_name_debtors")
-        cphone = st.text_input("טלפון (לא חובה)", key="new_cust_phone_debtors")
-        if st.button("הוסף לקוח", key="add_cust_debtors"):
-            if cname.strip():
-                add_customer(cust_ws, cname.strip(), cphone.strip())
-                clear_data_cache()
-                reset_fields(["new_cust_name_debtors", "new_cust_phone_debtors"])
-                st.session_state["flash_msg"] = f"✅ נוסף לקוח: {cname}"
-                st.rerun()
-            else:
-                st.warning("הזן שם לקוח")
+        render_add_customer("debt")
+
+# ---- לקוחות ----
+with tab_customers:
+    st.subheader("לקוחות")
+
+    if cust_df.empty:
+        st.info("אין עדיין לקוחות. אפשר להוסיף כאן, או תוך כדי מכירה.")
+    else:
+        q = st.text_input("חיפוש לפי שם / טלפון / כתובת", key="cust_search").strip().lower()
+        view = cust_df
+        if q:
+            hay = (cust_df["שם"].astype(str) + " " + cust_df["טלפון"].astype(str) + " " +
+                   cust_df["כתובת"].astype(str)).str.lower()
+            view = cust_df[hay.str.contains(q, regex=False)]
+
+        if view.empty:
+            st.info("לא נמצאו לקוחות מתאימים.")
+        else:
+            stat_rows = []
+            for _, c in view.iterrows():
+                p = customer_purchases(log_df, c)
+                last = p["תאריך_dt"].max() if not p.empty else pd.NaT
+                stat_rows.append({
+                    "לקוח": c["short"],
+                    "טלפון": str(c["טלפון"]).strip(),
+                    "כתובת": str(c["כתובת"]).strip(),
+                    "קניות": int(p["תאריך"].nunique()) if not p.empty else 0,
+                    "סה\"כ קניות (₪)": float(p["סה\"כ"].sum()) if not p.empty else 0.0,
+                    "קנייה אחרונה": last.strftime("%d/%m/%Y") if pd.notna(last) else "—",
+                    "חוב (₪)": float(c["יתרת חוב"]),
+                })
+            stats_df = pd.DataFrame(stat_rows).sort_values("סה\"כ קניות (₪)", ascending=False)
+            st.dataframe(stats_df, width="stretch", hide_index=True)
+
+            # --- כרטיס לקוח ---
+            card_options = ["בחר לקוח…"] + view["label"].tolist()
+            if st.session_state.get("cust_card_select") not in card_options:
+                st.session_state.pop("cust_card_select", None)
+            card_choice = st.selectbox("כרטיס לקוח", card_options, key="cust_card_select")
+
+            if card_choice != "בחר לקוח…":
+                c = view[view["label"] == card_choice].iloc[0]
+                cid = str(c["מזהה"]).strip()
+                p = customer_purchases(log_df, c)
+
+                st.markdown(f"### {c['short']}")
+                st.write(f"📞 {str(c['טלפון']).strip() or '—'}  \n📍 {str(c['כתובת']).strip() or '—'}")
+
+                card_total = float(p["סה\"כ"].sum()) if not p.empty else 0.0
+                card_count = int(p["תאריך"].nunique()) if not p.empty else 0
+                last = p["תאריך_dt"].max() if not p.empty else pd.NaT
+                last_label = last.strftime("%d/%m/%Y") if pd.notna(last) else "—"
+                card_debt = float(c["יתרת חוב"])
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("סה\"כ קניות", f"₪{card_total:,.0f}")
+                m2.metric("מס' קניות", f"{card_count}")
+                m3.metric("קנייה אחרונה", last_label)
+                m4.metric("חוב פתוח", f"₪{card_debt:,.0f}")
+
+                if p.empty:
+                    st.info("עדיין אין קניות רשומות ללקוח הזה.")
+                else:
+                    hist = p.sort_values("תאריך_dt", ascending=False)[
+                        ["תאריך", "שם היין", "כמות", "מחיר", "סה\"כ", "אופן תשלום"]
+                    ]
+                    st.dataframe(hist, width="stretch", hide_index=True)
+
+                with st.expander("✏️ עריכת פרטים"):
+                    e_name = st.text_input("שם", value=str(c["שם"]), key=f"edit_name_{cid}")
+                    e_phone = st.text_input("טלפון", value=str(c["טלפון"]), key=f"edit_phone_{cid}")
+                    e_addr = st.text_input("כתובת", value=str(c["כתובת"]), key=f"edit_addr_{cid}")
+                    if st.button("שמור פרטים", key=f"edit_save_{cid}"):
+                        update_customer_details(cust_ws, int(c["_row"]), e_name.strip(), e_phone.strip(), e_addr.strip())
+                        clear_data_cache()
+                        reset_fields([f"edit_name_{cid}", f"edit_phone_{cid}", f"edit_addr_{cid}"])
+                        st.session_state["flash_msg"] = "✅ פרטי הלקוח עודכנו"
+                        st.rerun()
+
+    with st.expander("+ הוסף לקוח חדש"):
+        render_add_customer("cust")
 
 # ---- דוחות ----
 with tab_reports:
     st.subheader("סיכום")
 
-    log_df = load_sales_log_df(sales_ws)  # קריאה אחת בלבד, בשימוש גם למטרים וגם לטבלת התנועות
     if not log_df.empty:
-        log_df["תאריך_dt"] = pd.to_datetime(log_df["תאריך"], errors="coerce")
-        log_df["מחיר"] = pd.to_numeric(log_df["מחיר"], errors="coerce").fillna(0)
-        log_df["כמות"] = pd.to_numeric(log_df["כמות"], errors="coerce").fillna(0)
-        log_df["סה\"כ"] = log_df["מחיר"] * log_df["כמות"]
-
         today = pd.Timestamp.now().normalize()
         week_ago = today - pd.Timedelta(days=7)
         month_start = today.replace(day=1)
@@ -543,7 +730,7 @@ with tab_reports:
 
     st.subheader("תנועות אחרונות")
     if not log_df.empty:
-        recent = log_df.drop(columns=["תאריך_dt", "סה\"כ"], errors="ignore").tail(25).iloc[::-1]
+        recent = log_df.drop(columns=["תאריך_dt", "סה\"כ", "מזהה לקוח"], errors="ignore").tail(25).iloc[::-1]
         st.dataframe(recent, width="stretch", hide_index=True)
     else:
         st.info("אין עדיין תנועות.")
