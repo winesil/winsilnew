@@ -38,6 +38,7 @@ SALES_LOG_BASE_COLS = ["תאריך", "שם היין", "סוג", "מחיר", "כ�
 SALES_LOG_EXTRA_COLS = ["אופן תשלום", "לקוח", "מזהה לקוח"]
 
 NO_CUSTOMER = "ללא לקוח"
+REPORT_START = pd.Timestamp("2026-11-01")  # תחילת המדידה — נתונים לפני כן לא נכללים בדוחות
 DATA_TTL = 30  # שניות — כמה זמן לשמור נתונים בזיכרון לפני שקוראים שוב מהגיליון
 
 st.set_page_config(page_title="קופה — ניהול הכנסות וחייבים", page_icon="🍷", layout="centered")
@@ -709,28 +710,96 @@ with tab_customers:
 
 # ---- דוחות ----
 with tab_reports:
-    st.subheader("סיכום")
+    TOTAL = "סה\"כ"
+    st.subheader("דוחות מכירה")
+    st.caption(f"המדידה מתחילה ב-{REPORT_START.strftime('%d/%m/%Y')} — נתונים קודמים לא נכללים.")
 
-    if not log_df.empty:
-        today = pd.Timestamp.now().normalize()
-        week_ago = today - pd.Timedelta(days=7)
-        month_start = today.replace(day=1)
+    rep_all = log_df[log_df["תאריך_dt"] >= REPORT_START].copy() if not log_df.empty else log_df.copy()
+    today = pd.Timestamp.now().normalize()
 
-        today_rev = log_df[log_df["תאריך_dt"] >= today]["סה\"כ"].sum()
-        week_rev = log_df[log_df["תאריך_dt"] >= week_ago]["סה\"כ"].sum()
-        month_rev = log_df[log_df["תאריך_dt"] >= month_start]["סה\"כ"].sum()
+    d1, d2 = st.columns(2)
+    from_d = d1.date_input("מתאריך", value=REPORT_START.date(), min_value=REPORT_START.date(), key="rep_from")
+    to_d = d2.date_input("עד תאריך", value=today.date(), min_value=REPORT_START.date(), key="rep_to")
+
+    if rep_all.empty:
+        rep = rep_all
     else:
-        today_rev = week_rev = month_rev = 0
+        rep = rep_all[(rep_all["תאריך_dt"] >= pd.Timestamp(from_d)) &
+                      (rep_all["תאריך_dt"] < pd.Timestamp(to_d) + pd.Timedelta(days=1))].copy()
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("הכנסות היום", f"₪{today_rev:,.0f}")
-    c2.metric("7 ימים אחרונים", f"₪{week_rev:,.0f}")
-    c3.metric("החודש", f"₪{month_rev:,.0f}")
-    c4.metric("חובות פתוחים", f"₪{total_debt:,.0f}")
-
-    st.subheader("תנועות אחרונות")
-    if not log_df.empty:
-        recent = log_df.drop(columns=["תאריך_dt", "סה\"כ", "מזהה לקוח"], errors="ignore").tail(25).iloc[::-1]
-        st.dataframe(recent, width="stretch", hide_index=True)
+    if rep.empty:
+        st.info("אין מכירות בטווח שנבחר.")
     else:
-        st.info("אין עדיין תנועות.")
+        rep["אופן"] = rep["אופן תשלום"].astype(str).str.strip().replace("", "לא צוין")
+        rep["_sale"] = rep["תאריך"].astype(str) + "|" + rep["לקוח"].astype(str)
+
+        # עלות לפי שם יין (מהמלאי). רק שורות שנמצאה להן עלות חיובית נכללות ברווח.
+        cost_col = next((c for c in inv_df.columns if str(c).strip() == "מחיר קניה"), None) if not inv_df.empty else None
+        if cost_col:
+            cost_map = {}
+            for _, r in inv_df.iterrows():
+                nm = str(r["שם היין"]).strip()
+                cst = pd.to_numeric(r[cost_col], errors="coerce")
+                if pd.notna(cst) and cst > 0 and nm not in cost_map:
+                    cost_map[nm] = float(cst)
+            rep["_cost"] = rep["שם היין"].astype(str).str.strip().map(cost_map)
+        else:
+            rep["_cost"] = float("nan")
+        has_cost = rep["_cost"].notna()
+        rep["_profit"] = (rep["מחיר"] - rep["_cost"]) * rep["כמות"]
+
+        revenue = rep[TOTAL].sum()
+        bottles = int(rep["כמות"].sum())
+        n_sales = rep["_sale"].nunique()
+        credit_rev = rep[rep["אופן"].str.contains("הקפה")][TOTAL].sum()
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("הכנסות", f"₪{revenue:,.0f}")
+        m2.metric("בקבוקים", f"{bottles:,}")
+        m3.metric("מספר מכירות", f"{n_sales:,}")
+        m4.metric("ממוצע למכירה", f"₪{(revenue / n_sales if n_sales else 0):,.0f}")
+
+        m5, m6, m7 = st.columns(3)
+        m5.metric("מזומן/אשראי", f"₪{revenue - credit_rev:,.0f}")
+        m6.metric("בהקפה", f"₪{credit_rev:,.0f}")
+        m7.metric("חובות פתוחים (כרגע)", f"₪{total_debt:,.0f}")
+
+        if has_cost.any():
+            cov = rep.loc[has_cost, TOTAL].sum() / revenue * 100 if revenue else 0
+            st.metric("רווח גולמי (על שורות עם מחיר קניה)", f"₪{rep.loc[has_cost, '_profit'].sum():,.0f}")
+            st.caption(f"הרווח מחושב רק על {cov:.0f}% מההכנסות — ליינות בלי מחיר קניה בגיליון אין חישוב רווח. "
+                       "העלות היא מחיר הקניה הנוכחי במלאי.")
+        else:
+            st.caption("אין מחירי קניה תואמים — לא ניתן לחשב רווח.")
+
+        zero_rows = rep[rep["מחיר"] <= 0]
+        if not zero_rows.empty:
+            st.warning(f"{len(zero_rows)} שורות במחיר 0 בטווח (מתנה/טעות?): " +
+                       ", ".join(zero_rows["שם היין"].astype(str).str.strip().unique()))
+
+        st.markdown("#### לפי יום")
+        daily = rep.assign(יום=rep["תאריך_dt"].dt.strftime("%Y-%m-%d")).groupby("יום").agg(
+            מכירות=("_sale", "nunique"), בקבוקים=("כמות", "sum"), הכנסות=(TOTAL, "sum")).reset_index()
+        st.dataframe(daily.sort_values("יום", ascending=False), width="stretch", hide_index=True)
+
+        st.markdown("#### לפי יין")
+        by_wine = rep.groupby("שם היין").agg(בקבוקים=("כמות", "sum"), הכנסות=(TOTAL, "sum")).reset_index()
+        st.dataframe(by_wine.sort_values("הכנסות", ascending=False), width="stretch", hide_index=True)
+
+        if not inv_df.empty:
+            st.markdown("#### לפי יקב")
+            winery_map = {str(r["שם היין"]).strip(): str(r["יקב"]).strip() for _, r in inv_df.iterrows()}
+            rep["יקב"] = rep["שם היין"].astype(str).str.strip().map(winery_map).fillna("לא ידוע")
+            by_w = rep.groupby("יקב").agg(בקבוקים=("כמות", "sum"), הכנסות=(TOTAL, "sum")).reset_index()
+            st.dataframe(by_w.sort_values("הכנסות", ascending=False), width="stretch", hide_index=True)
+
+        st.markdown("#### לפי לקוח")
+        rep["לקוח להצגה"] = rep["לקוח"].astype(str).str.strip().replace("", NO_CUSTOMER)
+        by_c = rep.groupby("לקוח להצגה").agg(מכירות=("_sale", "nunique"), בקבוקים=("כמות", "sum"),
+                                              הכנסות=(TOTAL, "sum")).reset_index()
+        st.dataframe(by_c.sort_values("הכנסות", ascending=False), width="stretch", hide_index=True)
+
+        st.markdown("#### תנועות בטווח")
+        shown = rep.drop(columns=["תאריך_dt", TOTAL, "מזהה לקוח", "אופן", "_sale", "_cost", "_profit",
+                                  "יקב", "לקוח להצגה"], errors="ignore").iloc[::-1]
+        st.dataframe(shown, width="stretch", hide_index=True)
